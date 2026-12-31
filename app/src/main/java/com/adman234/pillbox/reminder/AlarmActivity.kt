@@ -20,6 +20,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -38,7 +39,7 @@ import kotlinx.coroutines.launch
 
 /** The full screen shown over the lock screen for alarm-type reminders. */
 class AlarmActivity : ComponentActivity() {
-    private var eventId = -1L
+    private var eventId by mutableStateOf(-1L)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -47,12 +48,23 @@ class AlarmActivity : ComponentActivity() {
         eventId = intent.getLongExtra(EXTRA_EVENT, -1)
         setContent {
             PillboxTheme {
-                AlarmScreen(eventId, onAction = { action ->
-                    app.appScope.launch { app.scheduler.act(eventId, action, feedback = true) }
-                    finish()
-                }, onGone = { finish() })
+                val shown = eventId
+                // key: a new dose starts from a blank screen, so its buttons never act on the one before.
+                key(shown) {
+                    AlarmScreen(shown, onAction = { action ->
+                        app.appScope.launch { app.scheduler.act(shown, action, feedback = true) }
+                        finish()
+                    }, onGone = { finish() })
+                }
             }
         }
+    }
+
+    /** The screen was still open for an earlier dose when another alarm went off. */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        eventId = intent.getLongExtra(EXTRA_EVENT, -1)
     }
 
     companion object {
@@ -69,9 +81,11 @@ private fun AlarmScreen(eventId: Long, onAction: (DoseAction) -> Unit, onGone: (
     val ctx = androidx.compose.ui.platform.LocalContext.current
     var loaded by remember { mutableStateOf<Pair<DoseEvent, Medication>?>(null) }
     LaunchedEffect(eventId) {
-        val e = ctx.app.db.doses().get(eventId)
-        val m = e?.let { ctx.app.db.meds().get(it.medId) }
-        if (e == null || m == null || e.status != DoseStatus.PENDING) onGone() else loaded = e to m
+        // Keeps watching: a dose handled from its notification, or missed by now, closes the screen.
+        ctx.app.db.doses().observe(eventId).collect { e ->
+            val m = e?.let { ctx.app.db.meds().get(it.medId) }
+            if (e == null || m == null || e.status != DoseStatus.PENDING) onGone() else loaded = e to m
+        }
     }
     val snoozeMin by remember { mutableStateOf(10) }
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {

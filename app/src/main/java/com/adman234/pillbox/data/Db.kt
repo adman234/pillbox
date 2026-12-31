@@ -53,6 +53,12 @@ interface DoseDao {
     @Query("SELECT * FROM dose_event WHERE id = :id")
     suspend fun get(id: Long): DoseEvent?
 
+    @Query("SELECT * FROM dose_event WHERE id = :id")
+    fun observe(id: Long): Flow<DoseEvent?>
+
+    @Query("SELECT scheduledAt FROM dose_event WHERE medId = :medId AND extra = 0 AND status IN ('TAKEN', 'SKIPPED') AND scheduledAt >= :from AND scheduledAt <= :now")
+    suspend fun handledBetween(medId: Long, from: Long, now: Long): List<Long>
+
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertIgnore(e: DoseEvent): Long
 

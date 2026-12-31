@@ -5,6 +5,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import androidx.room.withTransaction
 import com.adman234.pillbox.MainActivity
 import com.adman234.pillbox.data.DoseEvent
 import com.adman234.pillbox.data.DoseStatus
@@ -44,9 +45,30 @@ class Scheduler(
         private const val RC_REFILL = 1
     }
 
-    /** Bring alarms and dose events up to date. [rebuildFuture] discards and regenerates future doses. */
-    suspend fun reconcile(rebuildFuture: Boolean = false) = mutex.withLock {
-        reconcileLocked(System.currentTimeMillis(), rebuildFuture)
+    /**
+     * Bring alarms and dose events up to date. [rebuildFuture] discards and regenerates future doses.
+     * [showAgain] is for after a restart, which clears notifications: doses that were showing come back.
+     */
+    suspend fun reconcile(rebuildFuture: Boolean = false, showAgain: Boolean = false) = mutex.withLock {
+        val now = System.currentTimeMillis()
+        if (showAgain) {
+            db.doses().pending().filter { it.fireCount > 0 && it.scheduledAt in (now - MISSED_GRACE_MS)..now }
+                .forEach { db.doses().update(it.copy(nextFireAt = minOf(it.nextFireAt, now))) }
+        }
+        reconcileLocked(now, rebuildFuture)
+    }
+
+    /** Replace everything with an imported backup, all or nothing. */
+    suspend fun replaceAll(meds: List<Medication>, events: List<DoseEvent>) = mutex.withLock {
+        val old = db.doses().all()
+        db.withTransaction {
+            db.doses().clear()
+            db.meds().clear()
+            meds.forEach { db.meds().insert(it) }
+            events.forEach { db.doses().insertReplace(it) }
+        }
+        old.forEach { cancelAlarm(it.id); Notifier.dismiss(ctx, it.id) }
+        reconcileLocked(System.currentTimeMillis(), true)
     }
 
     suspend fun onMedicationChanged(medId: Long) = mutex.withLock {
@@ -89,8 +111,17 @@ class Scheduler(
         else Notifier.dismiss(ctx, e.id)
     }
 
-    /** Log a dose that was not scheduled ("take now", as-needed medication). */
+    /**
+     * "Take now". A dose that is due and waiting is the one being taken, so it is marked taken
+     * instead of asking for it again. Otherwise this logs a dose that was not scheduled.
+     */
     suspend fun logExtraDose(medId: Long, at: Long = System.currentTimeMillis()) = mutex.withLock {
+        val due = db.doses().pending().filter { it.medId == medId && it.scheduledAt <= at }.maxByOrNull { it.scheduledAt }
+        if (due != null) {
+            finish(due, DoseStatus.TAKEN, at)
+            Notifier.dismiss(ctx, due.id)
+            return@withLock
+        }
         db.doses().insertReplace(
             DoseEvent(
                 medId = medId, scheduledAt = at, status = DoseStatus.TAKEN,
@@ -140,7 +171,11 @@ class Scheduler(
             val times = ScheduleEngine.occurrences(
                 m.spec(), Instant.ofEpochMilli(from), Instant.ofEpochMilli(now + HORIZON_MS), zone, s.dstAdjust,
             )
+            val gap = ScheduleEngine.shortestGapMinutes(m.spec())
+            val handled = db.doses().handledBetween(m.id, now - 24L * 60 * 60 * 1000, now)
             for (t in times) {
+                // After a time zone change the same dose turns up at another moment: don't ask for it twice.
+                if (ScheduleEngine.sameDose(t.toEpochMilli(), handled, gap)) continue
                 db.doses().insertIgnore(DoseEvent(medId = m.id, scheduledAt = t.toEpochMilli(), nextFireAt = t.toEpochMilli()))
             }
         }

@@ -36,12 +36,8 @@ object Backup {
         // Parse everything before touching the database so a bad file cannot wipe it.
         val parsedMeds = (0 until meds.length()).map { jsonToMed(meds.getJSONObject(it)) }
         val parsedEvents = (0 until events.length()).map { jsonToEvent(events.getJSONObject(it)) }
-        app.db.doses().all().forEach { app.scheduler.deleteEvent(it.id) }
-        app.db.meds().clear()
-        parsedMeds.forEach { app.db.meds().insert(it) }
-        parsedEvents.forEach { app.db.doses().insertReplace(it) }
+        app.scheduler.replaceAll(parsedMeds, parsedEvents)
         root.optJSONObject("settings")?.let { j -> app.settings.update { jsonToSettings(j, it) } }
-        app.scheduler.reconcile(rebuildFuture = true)
         true
     }
 

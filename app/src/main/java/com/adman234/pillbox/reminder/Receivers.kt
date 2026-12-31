@@ -34,7 +34,9 @@ class SystemEventReceiver : BroadcastReceiver() {
             Intent.ACTION_MY_PACKAGE_REPLACED -> true
             else -> false
         }
-        async(context) { context.app.scheduler.reconcile(rebuildFuture = rebuild) }
+        // A restart or an app update clears notifications, so doses still waiting are shown again.
+        val cleared = intent.action == Intent.ACTION_BOOT_COMPLETED || intent.action == Intent.ACTION_MY_PACKAGE_REPLACED
+        async(context) { context.app.scheduler.reconcile(rebuildFuture = rebuild, showAgain = cleared) }
     }
 }
 

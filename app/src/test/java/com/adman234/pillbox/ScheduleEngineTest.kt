@@ -82,6 +82,37 @@ class ScheduleEngineTest {
         )
     }
 
+    @Test fun intervalThatDoesNotDivideTheDayKeepsItsSpacing() {
+        // every 7 h, day and night: never closer than 7 h, also across midnight
+        val s = spec(freq = Freq.INTERVAL, interval = 420, iStart = 480)
+        val r = run(s, LocalDateTime.of(2026, 3, 1, 0, 0), LocalDateTime.of(2026, 3, 6, 0, 0))
+        assertEquals(LocalDateTime.of(2026, 3, 1, 8, 0), r[0])
+        r.zipWithNext { a, b -> assertEquals(Duration.ofHours(7), Duration.between(a, b)) }
+        // looking from another moment gives the same doses
+        val later = run(s, LocalDateTime.of(2026, 3, 4, 3, 0), LocalDateTime.of(2026, 3, 6, 0, 0))
+        assertEquals(r.filter { !it.isBefore(LocalDateTime.of(2026, 3, 4, 3, 0)) }, later)
+    }
+
+    @Test fun roundTheClockCourseEnds() {
+        val r = run(spec(freq = Freq.INTERVAL, interval = 420, duration = 2), LocalDateTime.of(2026, 3, 1, 0, 0), LocalDateTime.of(2026, 3, 9, 0, 0))
+        assertTrue(r.last().isBefore(LocalDateTime.of(2026, 3, 3, 8, 0)))
+    }
+
+    @Test fun sameDoseInAnotherTimeZoneIsNotANewOne() {
+        val day = LocalDateTime.of(2026, 3, 2, 8, 0)
+        fun at(z: String) = day.atZone(ZoneId.of(z)).toInstant().toEpochMilli()
+        val taken = listOf(at("America/Chicago"))
+        val daily = ScheduleEngine.shortestGapMinutes(spec())
+        assertEquals(1440, daily)
+        assertTrue(ScheduleEngine.sameDose(at("America/New_York"), taken, daily))
+        assertTrue(ScheduleEngine.sameDose(at("America/Denver"), taken, daily))
+        assertTrue(!ScheduleEngine.sameDose(day.plusDays(1).atZone(ZoneId.of("America/New_York")).toInstant().toEpochMilli(), taken, daily))
+        // the evening dose of a twice-daily medicine is still a new one
+        val twice = ScheduleEngine.shortestGapMinutes(spec(times = listOf(480, 1200)))
+        assertEquals(720, twice)
+        assertTrue(!ScheduleEngine.sameDose(day.withHour(20).atZone(ZoneId.of("America/New_York")).toInstant().toEpochMilli(), taken, twice))
+    }
+
     @Test fun intervalWithLastDoseLimit() {
         // every 4 h from 08:00 until 20:00 => 08, 12, 16, 20
         val s = spec(freq = Freq.INTERVAL, interval = 240, iStart = 480, iEnd = 1200)

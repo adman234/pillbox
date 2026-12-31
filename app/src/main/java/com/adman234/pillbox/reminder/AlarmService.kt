@@ -14,6 +14,7 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import com.adman234.pillbox.app
+import com.adman234.pillbox.data.DoseStatus
 import kotlinx.coroutines.launch
 
 /**
@@ -23,6 +24,9 @@ import kotlinx.coroutines.launch
 class AlarmService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private val active = linkedSetOf<Long>()
+
+    /** The dose whose notification the service is holding. The others ringing have an ordinary one. */
+    private var foreground = NONE
     private var player: MediaPlayer? = null
     private var vibrator: Vibrator? = null
     private val timeout = Runnable { giveUpRinging() }
@@ -39,6 +43,7 @@ class AlarmService : Service() {
             ACTION_DISMISS -> {
                 active.remove(id)
                 if (active.isEmpty()) stopRinging()
+                else if (foreground == id) ring(active.last(), startId) // another dose is still waiting: bring it up
                 // Posted after the foreground notification is gone, so it replaces rather than races it.
                 val message = intent.getStringExtra(EXTRA_MESSAGE)
                 if (message != null) {
@@ -53,20 +58,32 @@ class AlarmService : Service() {
 
     private fun ring(eventId: Long, startId: Int) {
         // Start the foreground state right away; the service has only a few seconds to do so.
+        val before = foreground
         startForegroundCompat(eventId, placeholder(eventId))
+        foreground = eventId
         active += eventId
         app.appScope.launch {
             val db = app.db
             val e = db.doses().get(eventId)
             val med = e?.let { db.meds().get(it.medId) }
             if (e == null || med == null) {
-                handler.post { active.remove(eventId); if (active.isEmpty()) stopRinging() }
+                handler.post {
+                    active.remove(eventId)
+                    if (active.isEmpty()) stopRinging() else if (foreground == eventId) ring(active.last(), startId)
+                }
                 return@launch
             }
             val s = app.settings.current()
             val n = Notifier.build(this@AlarmService, med, e, db.doses().lastTaken(med.id), s)
+            // Android drops the notification the service held before, so give that dose its own again.
+            val other = db.doses().get(before)?.takeIf { before != eventId && it.status == DoseStatus.PENDING }
+            val otherMed = other?.let { db.meds().get(it.medId) }
             handler.post {
-                startForegroundCompat(eventId, n)
+                if (eventId !in active) return@post // handled in the meantime
+                if (foreground == eventId) startForegroundCompat(eventId, n)
+                if (other != null && otherMed != null && other.id in active) {
+                    Notifier.post(this@AlarmService, otherMed, other, null, s, alarm = false)
+                }
                 startSound(s.alarmSound, s.alarmVibrate)
                 handler.removeCallbacks(timeout)
                 handler.postDelayed(timeout, RING_LIMIT_MS)
@@ -188,6 +205,7 @@ class AlarmService : Service() {
         vibrator?.cancel()
         vibrator = null
         active.clear()
+        foreground = NONE
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -213,6 +231,7 @@ class AlarmService : Service() {
         const val RING_LIMIT_MS = 2L * 60 * 1000
         const val ACTION_TEST = "com.adman234.pillbox.TEST_ALARM"
         private const val TEST_EVENT = -2L
+        private const val NONE = -1L
         private const val TEST_MS = 8_000L
 
         fun startTest(ctx: Context) {

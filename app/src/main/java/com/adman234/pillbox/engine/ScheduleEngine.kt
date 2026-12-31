@@ -3,6 +3,7 @@ package com.adman234.pillbox.engine
 import com.adman234.pillbox.data.DayRule
 import com.adman234.pillbox.data.Freq
 import java.time.DayOfWeek
+import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -40,6 +41,7 @@ object ScheduleEngine {
         dstAdjust: Boolean,
     ): List<Instant> {
         if (!to.isAfter(from)) return emptyList()
+        if (isRoundTheClock(spec)) return roundTheClock(spec, from, to, zone, dstAdjust)
         val out = ArrayList<Instant>()
         var day = from.atZone(zone).toLocalDate().minusDays(1)
         val last = to.atZone(zone).toLocalDate().plusDays(1)
@@ -55,6 +57,46 @@ object ScheduleEngine {
         }
         return out.distinct().sorted()
     }
+
+    /** Every so many hours, day and night, every day: one unbroken grid, not one that restarts each morning. */
+    private fun isRoundTheClock(spec: ReminderSpec) =
+        spec.freq == Freq.INTERVAL && spec.dayRule == DayRule.EVERY_DAY && spec.intervalEndMin <= spec.intervalStartMin
+
+    private fun roundTheClock(spec: ReminderSpec, from: Instant, to: Instant, zone: ZoneId, dstAdjust: Boolean): List<Instant> {
+        val step = spec.intervalMinutes.coerceAtLeast(5).toLong()
+        val first = LocalDate.ofEpochDay(spec.startEpochDay).atStartOfDay().plusMinutes(spec.intervalStartMin.toLong())
+        val end = if (spec.durationDays > 0) first.plusDays(spec.durationDays.toLong()) else null
+        // Start a day early and stop a day late, because the clock may shift in between.
+        val begin = from.atZone(zone).toLocalDateTime().minusDays(1)
+        var k = (Duration.between(first, begin).toMinutes() / step).coerceAtLeast(0)
+        val last = to.atZone(zone).toLocalDateTime().plusDays(1)
+        val out = ArrayList<Instant>()
+        while (true) {
+            val local = first.plusMinutes(k++ * step)
+            if (local.isAfter(last) || (end != null && !local.isBefore(end))) break
+            val t = resolve(local, zone, dstAdjust)
+            if (!t.isBefore(from) && t.isBefore(to)) out += t
+        }
+        return out.distinct().sorted()
+    }
+
+    /**
+     * Shortest time between two doses, in minutes. Used to tell a new dose from one that only
+     * moved because the phone changed time zone.
+     */
+    fun shortestGapMinutes(spec: ReminderSpec): Int {
+        if (spec.freq == Freq.INTERVAL && isRoundTheClock(spec)) return spec.intervalMinutes.coerceAtLeast(5)
+        val m = minutesOfDay(spec)
+        if (m.isEmpty()) return 24 * 60
+        return (m.zipWithNext { a, b -> b - a } + (m.first() + 24 * 60 - m.last())).filter { it > 0 }.minOrNull() ?: (24 * 60)
+    }
+
+    /**
+     * True when [t] is a dose in [handled] (doses already taken or skipped) seen again at another
+     * moment, because the time zone changed: 08:00 in Chicago and 08:00 in New York are the same dose.
+     */
+    fun sameDose(t: Long, handled: List<Long>, gapMinutes: Int): Boolean =
+        handled.any { it != t && kotlin.math.abs(it - t) < gapMinutes * 60_000L / 2 }
 
     /** Minutes after the start of a day on which a dose happens. May exceed 1439 for interval grids. */
     fun minutesOfDay(spec: ReminderSpec): List<Int> = when (spec.freq) {
